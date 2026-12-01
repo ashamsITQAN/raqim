@@ -16,7 +16,7 @@
 /* --- LAME wrapper (raqim_lame.c) --- */
 typedef struct ENC ENC;
 ENC* enc_init(int,int,int,int,int,int); float* enc_buf(ENC*,int,int); unsigned char* enc_out(ENC*);
-int enc_encode(ENC*,int); int enc_flush(ENC*); void enc_free(ENC*);
+int enc_encode(ENC*,int); int enc_flush(ENC*); void enc_free(ENC*); int enc_lametag(ENC*);
 /* --- FDK AAC wrapper (raqim_aac.c) --- */
 typedef struct AENC AENC;
 AENC* aac_init(int,int,int,int); short* aac_buf(AENC*,int); int aac_frame_len(AENC*); int aac_delay(AENC*);
@@ -50,6 +50,7 @@ typedef struct {
   ENC *lame; AENC *aac;
   /* aac */
   int frameLen, delay; long long inSamples; uint32_t *sizes; int nAU, capAU, maxAU; RaqimOut aus;
+  size_t mp3Start; /* where the MP3 stream starts in out: its first frame is LAME's placeholder for the header */
   RaqimOut *out; char *err;
 } Pipe;
 
@@ -63,6 +64,7 @@ static int pipe_open(Pipe *p, int sr, int nch){
     p->outCh = p->forceJoint?2:p->nch;
     int outRate = in_list(OK_RATES,9,sr)? sr : ((sr%48000==0)?48000:44100);
     lock(); p->lame=enc_init(sr,p->nch,outRate,p->kbps,p->quality,p->forceJoint?1:0); unlock();
+    p->mp3Start=p->out->len;
     if(!p->lame){ snprintf(p->err,256,"تعذّرت تهيئة مرمِّز LAME"); return -1; }
   } else {
     if(!in_list(AAC_RATES,12,sr)){ snprintf(p->err,256,"تردد المصدر (%d) غير مدعوم في AAC",sr); return -1; }
@@ -118,6 +120,8 @@ static void b64(const unsigned char *d,int n,char *o){ static const char*T="ABCD
 static int pipe_finish(Pipe *p){
   if(p->fmt==RAQIM_FMT_MP3){
     int k=enc_flush(p->lame); if(k>0 && out_put(p->out,enc_out(p->lame),k)) return -1;
+    /* the LAME header (frames, seek table, the encoder's delay and padding) over the placeholder frame (as the JS Pipe) */
+    int t=enc_lametag(p->lame); if(t>0 && p->mp3Start+(size_t)t<=p->out->len) memcpy(p->out->data+p->mp3Start,enc_out(p->lame),t);
     enc_free(p->lame); p->lame=NULL; return 0;
   }
   for(int i=0;i<10000;i++){ int k=aac_encode(p->aac,0,0,1); if(k==-2) break; if(aac_take(p,k)) return -1; if(k==0) break; }
@@ -195,6 +199,27 @@ static int do_wav(In *s, Pipe *p){
 }
 
 /* ---------- MP3 (minimp3, float) ---------- */
+/* The header an encoder may put in the first frame instead of sound (Xing / Info / VBRI), as infoFrame() in the
+   browser: for LAME's, players skip the encoder's delay plus the decoder's 529 samples at the start and the encoder's
+   padding at the end; without LAME's fields they skip nothing. Returns 1 when the frame is such a header. */
+static uint32_t be32(const unsigned char*b){ return (uint32_t)b[0]<<24|b[1]<<16|b[2]<<8|b[3]; }
+static int info_frame(const unsigned char *f, int len, long long *skip, long long *keep){
+  if(len<4) return 0;
+  int ver=(f[1]>>3)&3, mono=((f[3]>>6)&3)==3, samples=ver==3?1152:576;
+  int at=4+((f[1]&1)?0:2)+(ver==3?(mono?17:32):(mono?9:17));
+  if(at+8<=len && (!memcmp(f+at,"Xing",4)||!memcmp(f+at,"Info",4))){
+    uint32_t flags=be32(f+at+4); int c=at+8; long long frames=-1;
+    if(flags&1){ frames=be32(f+c); c+=4; } if(flags&2) c+=4; if(flags&4) c+=100; if(flags&8) c+=4;
+    *skip=0; *keep=-1;
+    if(c+24<=len && (!memcmp(f+c,"LAME",4)||!memcmp(f+c,"Lavc",4)||!memcmp(f+c,"Lavf",4)||!memcmp(f+c,"L3.9",4))){
+      int delay=f[c+21]<<4|f[c+22]>>4, padding=(f[c+22]&15)<<8|f[c+23];
+      *skip=delay+529; if(frames>=0){ long long k=frames*samples-delay-padding; *keep=k<0?0:k; }
+    }
+    return 1;
+  }
+  if(len>=40 && !memcmp(f+36,"VBRI",4)){ *skip=0; *keep=-1; return 1; }
+  return 0;
+}
 static int do_mp3(In *s, Pipe *p){
   if(in_need(s,10) && !memcmp(s->buf+s->pos,"ID3",3)){
     const unsigned char *h=s->buf+s->pos; long long sz=10+((h[6]&127)<<21|(h[7]&127)<<14|(h[8]&127)<<7|(h[9]&127))+((h[5]&0x10)?10:0);
@@ -203,16 +228,26 @@ static int do_mp3(In *s, Pipe *p){
   static const int BATCH=65536;
   mp3dec_t dec; mp3dec_init(&dec);
   float pcm[MINIMP3_MAX_SAMPLES_PER_FRAME]; mp3dec_frame_info_t info;
-  float *L=malloc(sizeof(float)*(BATCH+1152)), *R=malloc(sizeof(float)*(BATCH+1152)); int fill=0, opened=0, chs=1, rc=0;
+  float *L=malloc(sizeof(float)*(BATCH+1152)), *R=malloc(sizeof(float)*(BATCH+1152)); int fill=0, opened=0, chs=1, rc=0, first=1;
+  long long skip=0, left=-1; /* samples to drop at the start; samples to keep after them (-1: all) */
   if(!L||!R){ free(L);free(R); return -1; }
   for(;;){
     if(s->cancel&&*s->cancel){ rc=-2; break; }
     in_need(s,16384);
     int avail=s->len-s->pos; if(avail<=0) break;
+    /* an ID3v1 tag ends the file: it is not sound, and left in it costs the last frame its sync */
+    if(s->eof && avail>=128 && !memcmp(s->buf+s->len-128,"TAG",3)){ avail-=128; if(avail<=0) break; }
     int n=mp3dec_decode_frame(&dec,s->buf+s->pos,avail,pcm,&info);
     if(info.frame_bytes==0){ if(s->eof) break; if(!in_fill(s)&&s->len-s->pos==avail) break; continue; }
+    const unsigned char *fr=s->buf+s->pos+info.frame_offset; int frLen=info.frame_bytes-info.frame_offset;
     s->pos+=info.frame_bytes;
+    if(first){ first=0; if(info_frame(fr,frLen,&skip,&left)) continue; }
     if(n<=0) continue;
+    int a0=0; if(skip>0){ a0=skip<n?(int)skip:n; skip-=a0; }
+    int a1=n; if(left>=0){ if(a0+left<a1) a1=a0+(int)left; left-=a1-a0; }
+    if(a1<=a0) continue;
+    if(a0){ memmove(pcm,pcm+a0*info.channels,sizeof(float)*(size_t)(a1-a0)*info.channels); }
+    n=a1-a0;
     if(!opened){ chs=info.channels; if(pipe_open(p,info.hz,chs)){ rc=-1; break; } opened=1; }
     for(int i=0;i<n;i++){ L[fill+i]=pcm[i*info.channels]; R[fill+i]=info.channels>1?pcm[i*info.channels+1]:pcm[i*info.channels]; }
     fill+=n;

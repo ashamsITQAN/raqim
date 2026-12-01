@@ -32,7 +32,7 @@ fetch "$FDK_REPO"  "$FDK_COMMIT"  "$WORK/fdk-aac"
   $ZCC -DHAVE_CONFIG_H -I"$HERE/lame" -Iinclude -Ilibmp3lame \
     $(ls libmp3lame/*.c | grep -v mpglib_interface) "$HERE/lame/raqim_lame.c" \
     -mexec-model=reactor \
-    -Wl,--export=enc_init,--export=enc_buf,--export=enc_out,--export=enc_encode,--export=enc_flush,--export=enc_free,--export=enc_quality,--export=enc_mode,--export=malloc \
+    -Wl,--export=enc_init,--export=enc_buf,--export=enc_out,--export=enc_encode,--export=enc_flush,--export=enc_free,--export=enc_quality,--export=enc_mode,--export=enc_lametag,--export=malloc \
     -Wl,--strip-all -o "$OUT/lame.wasm" )
 
 # --- FDK AAC -> aac.wasm ---

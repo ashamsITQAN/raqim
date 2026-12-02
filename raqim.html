@@ -2,7 +2,7 @@
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="UTF-8">
-<meta name="raqim-version" content="1.1.0">
+<meta name="raqim-version" content="1.2.0">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>رقيم — تجهيز المصاحف الصوتية وفق معيار مرقوم</title>
 <style>
@@ -62,7 +62,7 @@
   .proglines{font-family:var(--mono);direction:ltr;text-align:left;font-size:12.5px;color:var(--muted);margin-top:6px;white-space:pre-line}
   #landing{padding:10px 0 20px}
   .lhead{text-align:center;color:var(--brand);font-size:22px;margin:18px 0 22px}
-  .lgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px}
+  .lgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,400px),1fr));gap:16px}
   .lcard{font:inherit;text-align:right;background:var(--card);border:1.5px solid var(--line);border-radius:14px;padding:20px;cursor:pointer;display:flex;flex-direction:column;gap:8px;color:var(--ink);transition:border-color .15s,box-shadow .15s,transform .15s}
   .lcard:hover,.lcard:focus-visible{border-color:var(--brand);box-shadow:0 6px 18px rgba(34,67,61,.12);transform:translateY(-2px);outline:none}
   .lcard b{font-size:17px;color:var(--brand)}
@@ -122,6 +122,12 @@
         <b>أريد فحص أسماء مصحف موجود</b>
         <span>التحقق من مطابقة أسماء الملفات لمعيار مرقوم حقلًا حقلًا.</span>
         <small>خطوة واحدة</small>
+      </button>
+      <button class="lcard" data-mode="hdr">
+        <span class="lnum">٤</span>
+        <b>أريد ضبط ترويسة الطول فقط في مصحف MP3 جاهز</b>
+        <span>إضافة الترويسة لملفات MP3 التي بلا ترويسة طول (مثل ملفات Sound Forge)، فتصحّ مدتها ويصحّ القفز فيها. لا تتغيّر الأسماء ولا البيانات الداخلية ولا الصوت.</span>
+        <small>خطوة واحدة، ولمصحف واحد أو عدة مصاحف معًا</small>
       </button>
     </div>
     <details class="why">
@@ -355,6 +361,28 @@
       <button class="b primary" id="wizNext">التالي</button>
     </div>
   </div>
+
+  <!-- ============ TAB: LENGTH HEADER ONLY ============ -->
+  <section id="tab-hdr" class="hidden">
+    <div class="card">
+      <h2>ضبط ترويسة الطول في ملفات MP3</h2>
+      <p class="hint">بعض البرامج (مثل Sound Forge) تكتب ملفات MP3 بلا ترويسة طول، فتحسب المشغّلات مدتها أقصر مما هي، ويتأخر فيها القفز إلى الآيات: قرابة ثانية في آخر سورة الملك، ونحو 16 ثانية في آخر البقرة. هنا تُضاف الترويسة وحدها قبل أول إطار من الصوت: لا تتغيّر أسماء الملفات ولا بياناتها الداخلية ولا شيء من الصوت، فتبقى التزمينات المعمولة عليها صالحة كما هي.</p>
+      <label class="hint" style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="hdrDeep" checked> يشمل المجلدات الفرعية (لمعالجة عدة مصاحف معًا)</label>
+      <div class="btns" style="margin-top:10px">
+        <button class="b primary" id="hdrPick">اختيار المجلد</button>
+        <button class="b primary hidden" id="hdrRun">أضف الترويسة</button>
+      </div>
+      <div class="summary" id="hdrSummary"></div>
+      <div class="bar hidden" id="hdrBar"><div></div></div>
+      <div id="hdrMsg" class="msg"></div>
+      <div class="tablewrap hidden" id="hdrWrap">
+        <table>
+          <thead><tr><th>#</th><th>الملف</th><th>الحالة</th></tr></thead>
+          <tbody id="hdrRows"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
 
   <!-- ============ TAB: CHECK ============ -->
   <section id="tab-check" class="hidden">
@@ -1646,8 +1674,66 @@ $("doConvert").onclick=async()=>{
   $("convOut").classList.remove("hidden"); $("convListWrap").classList.add("hidden");
 };
 
+/* ===================== LENGTH HEADER ONLY ===================== */
+// Mode 4: finds the MP3 files with no length header in a folder (and its subfolders) and gives each the header,
+// with withLengthHeader(): names, tags and every frame of sound stay as they were.
+let hdrList=[]; // {path, handle, state}
+const HDR_STATE={bare:["t-warn","بلا ترويسة طول"],ok:["t-ok","فيه ترويسة"],vbr:["t-mut","متغيّر الجودة: يُترك"],other:["t-mut","لم يُقرأ صوت MP3"],
+  done:["t-ok","✓ أُضيفت الترويسة"],skip:["t-mut","لم تُضف: الجودة غير ثابتة"],fail:["t-err","✗ تعذّر"]};
+async function* mp3Handles(dir,deep,prefix){
+  for await(const [name,h] of dir.entries()){
+    if(h.kind==="file"&&/\.mp3$/i.test(name)) yield {path:prefix+name,handle:h};
+    else if(deep&&h.kind==="directory") yield* mp3Handles(h,deep,prefix+name+"/");
+  }
+}
+function hdrRender(){
+  const n={}; hdrList.forEach(x=>n[x.state]=(n[x.state]||0)+1);
+  $("hdrSummary").innerHTML=`<span class="tag t-mut">ملفات MP3: ${hdrList.length}</span>`+Object.keys(HDR_STATE).filter(k=>n[k]).map(k=>`<span class="tag ${HDR_STATE[k][0]}">${HDR_STATE[k][1]}: ${n[k]}</span>`).join(" ");
+  $("hdrRows").innerHTML=hdrList.map((x,i)=>`<tr><td>${i+1}</td><td class="mono">${esc(x.path)}</td><td><span class="tag ${HDR_STATE[x.state][0]}">${HDR_STATE[x.state][1]}${x.err?": "+esc(x.err):""}</span></td></tr>`).join("");
+  vis("hdrWrap",hdrList.length>0);
+  const bare=n.bare||0; vis("hdrRun",bare>0); $("hdrRun").textContent=`أضف الترويسة إلى ${bare} ملف`;
+}
+$("hdrPick").onclick=async()=>{
+  let dir; try{ dir=await window.showDirectoryPicker({mode:"readwrite",startIn:await pickerStart()}) }catch(e){ return }
+  idbSet("lastDir",dir); showMsg("hdrMsg","warn","جارٍ فحص الملفات…"); vis("hdrRun",false); hdrList=[];
+  for await(const f of mp3Handles(dir,$("hdrDeep").checked,dir.name+"/")) hdrList.push(f);
+  hdrList.sort((a,b)=>a.path.localeCompare(b.path,"en",{numeric:true}));
+  for(let i=0;i<hdrList.length;i++){
+    const x=hdrList[i];
+    try{ const br=await detectBitrate(await x.handle.getFile()); x.state=!br?"other":br.vbr?"vbr":br.bare?"bare":"ok" }catch(e){ x.state="fail"; x.err=e.message||String(e) }
+    if(i%50===0) showMsg("hdrMsg","warn",`جارٍ فحص الملفات… ${i+1} / ${hdrList.length}`);
+  }
+  hdrRender();
+  const bare=hdrList.filter(x=>x.state==="bare").length;
+  showMsg("hdrMsg",bare?"warn":"ok",!hdrList.length?"لا توجد ملفات MP3 في هذا المجلد.":bare?`${bare} ملف بلا ترويسة طول. اضغط «أضف الترويسة» لإضافتها في مكانها.`:"كل الملفات فيها ترويسة؛ لا شيء يحتاج إلى تغيير.");
+};
+$("hdrRun").onclick=async()=>{
+  const todo=hdrList.filter(x=>x.state==="bare"); if(!todo.length) return;
+  $("hdrRun").disabled=true; $("hdrPick").disabled=true; vis("hdrBar",true);
+  let done=0;
+  for(let k=0;k<todo.length;k++){
+    const x=todo[k];
+    try{
+      const file=await x.handle.getFile(), blob=await withLengthHeader(file);
+      if(blob===file) x.state="skip";
+      else{
+        // written only when the new file reads as having the header, and is the old one plus that one frame
+        const chk=await detectBitrate(new File([blob],"x.mp3"));
+        if(!chk||chk.bare||blob.size<=file.size||blob.size-file.size>2000) throw new Error("لم يجتز الفحص بعد الإضافة");
+        const w=await x.handle.createWritable(); await w.write(blob); await w.close();
+        x.state="done"; done++;
+      }
+    }catch(e){ x.state="fail"; x.err=e.message||String(e) }
+    $("hdrBar").firstElementChild.style.width=((k+1)/todo.length*100)+"%";
+    showMsg("hdrMsg","warn",`جارٍ إضافة الترويسة… ${k+1} / ${todo.length}`);
+  }
+  hdrRender(); $("hdrRun").disabled=false; $("hdrPick").disabled=false;
+  const failed=todo.filter(x=>x.state==="fail").length;
+  showMsg("hdrMsg",failed?"err":"ok",`أُضيفت الترويسة إلى ${done} ملف.`+(failed?` وتعذّر ${failed} (انظر الجدول).`:"")+(done?" إن كانت هذه الملفات منشورة فارفعها من جديد، وتأكد أن مدتها صارت صحيحة حيث نُشرت.":""));
+};
+
 /* ===================== WIZARD / LANDING ===================== */
-var mode=null, step=0; // mode: null (landing) | "mp3" | "wav" | "check" | "all"
+var mode=null, step=0; // mode: null (landing) | "mp3" | "wav" | "check" | "hdr" | "all"
 function filesCheck(needDir){
   if(!items.length||items[0].virtual) return ["اختر المجلد أو الملفات أولًا"];
   if(!computeRows().some(r=>!r.blocking)) return ["لا توجد ملفات صالحة؛ حدّد السور في الجدول"];
@@ -1678,6 +1764,11 @@ function view(){
   vis("tabsBar",mode==="all");
   vis("wizNav",!!path);
   document.querySelectorAll("[data-allonly]").forEach(el=>vis(el,mode==="all"));
+  vis("tab-hdr",mode==="hdr");
+  if(mode==="hdr"){
+    $("wizTitle").textContent="ضبط ترويسة الطول فقط"; $("stepper").innerHTML="";
+    vis("tab-namer",false); vis("tab-check",false); window.scrollTo(0,0); return;
+  }
   if(mode===null){ vis("tab-namer",false); vis("tab-check",false); window.scrollTo(0,0); return }
   if(mode==="check"){
     $("wizTitle").textContent="فحص أسماء مصحف موجود"; $("stepper").innerHTML="";
